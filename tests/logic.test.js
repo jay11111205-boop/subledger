@@ -131,7 +131,7 @@ test('sanitizeImport rejects things that are not backups', () => {
 test('export then import round trips', () => {
   const state = {
     currency: '$',
-    subs: [{ id: 'x1', name: 'Music', cents: 1099, cycle: 'monthly', start: '2026-12-01', category: 'Music', note: 'family plan', active: true }]
+    subs: [{ id: 'x1', name: 'Music', cents: 1099, cycle: 'monthly', start: '2026-12-01', category: 'Music', note: 'family plan', trial: false, history: [], active: true }]
   };
   const back = L.sanitizeImport(JSON.parse(L.buildExport(state)));
   assert.deepEqual(back.subs, state.subs);
@@ -142,4 +142,94 @@ test('mergeSubs replaces by id and appends the rest', () => {
   const current = [{ id: '1', name: 'Old' }, { id: '2', name: 'Keep' }];
   const merged = L.mergeSubs(current, [{ id: '1', name: 'New' }, { id: '3', name: 'Added' }]);
   assert.deepEqual(merged.map(s => s.name), ['New', 'Keep', 'Added']);
+});
+
+test('two week and six month cycles', () => {
+  assert.equal(L.nextRenewal('2026-11-01', 'biweekly', '2026-11-02'), '2026-11-15');
+  assert.equal(L.nextRenewal('2026-08-31', 'semiannual', '2026-11-07'), '2027-02-28');
+  assert.ok(Math.abs(L.monthlyCents({ cents: 600, cycle: 'biweekly' }) - 1300) < 0.001);
+  assert.equal(L.monthlyCents({ cents: 600, cycle: 'semiannual' }), 100);
+});
+
+test('chargeDates lists each charge and includes both ends', () => {
+  const s = { start: '2026-01-31', cycle: 'monthly' };
+  assert.deepEqual(L.chargeDates(s, '2026-01-31', '2026-04-30'),
+    ['2026-01-31', '2026-02-28', '2026-03-31', '2026-04-30']);
+});
+
+test('a free trial is left out of totals until its first charge', () => {
+  const s = { cents: 1000, cycle: 'monthly', start: '2026-12-01', trial: true, active: true };
+  assert.equal(L.totals([s], '2026-11-20').monthly, 0);
+  assert.equal(L.totals([s], '2026-11-20').trials, 1);
+  assert.equal(L.totals([s], '2026-12-01').monthly, 1000);
+  const up = L.upcoming([Object.assign({ id: 'a', name: 'A' }, s)], '2026-11-20', 45);
+  assert.deepEqual(up.map((u) => u.firstCharge), [true, false]);
+});
+
+test('paused subscriptions show what they would cost', () => {
+  const t = L.totals([{ cents: 1000, cycle: 'monthly', active: false }], '2026-11-20');
+  assert.equal(t.monthly, 0);
+  assert.equal(t.pausedYearly, 12000);
+});
+
+test('forecast adds real charges to the right month', () => {
+  const f = L.forecast([
+    { cents: 100, cycle: 'monthly', start: '2026-01-31', active: true },
+    { cents: 9000, cycle: 'yearly', start: '2025-02-10', active: true },
+    { cents: 5, cycle: 'monthly', start: '2026-01-01', active: false }
+  ], '2026-11-15', 12);
+  assert.equal(f.length, 12);
+  assert.equal(f[0].label, 'Nov 2026');
+  assert.equal(f[11].label, 'Oct 2027');
+  assert.equal(f[3].cents, 9100);
+  assert.equal(f.reduce((n, m) => n + m.cents, 0), 1200 + 9000);
+});
+
+test('calendar rules keep renewals at the end of short months', () => {
+  assert.equal(L.repeatRule({ start: '2026-01-15', cycle: 'monthly' }), 'FREQ=MONTHLY;INTERVAL=1');
+  assert.equal(L.repeatRule({ start: '2026-01-31', cycle: 'monthly' }),
+    'FREQ=MONTHLY;INTERVAL=1;BYMONTHDAY=28,29,30,31;BYSETPOS=-1');
+  assert.equal(L.repeatRule({ start: '2026-01-15', cycle: 'biweekly' }), 'FREQ=WEEKLY;INTERVAL=2');
+  assert.equal(L.repeatRule({ start: '2024-02-29', cycle: 'yearly' }),
+    'FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=28,29;BYSETPOS=-1');
+  const ics = L.buildIcs({ id: 'a', start: '2026-12-31', cycle: 'yearly' }, '2026-11-01', 'A, B; C');
+  assert.match(ics, /DTEND;VALUE=DATE:20270101\r\n/);
+  assert.match(ics, /SUMMARY:A\\, B\\; C\r\n/);
+});
+
+test('spreadsheet export quotes cells and defuses formulas', () => {
+  const csv = L.buildCsv([{ name: '=SUM(A1)', cents: 999, cycle: 'monthly', start: '2026-11-01',
+    category: 'Other', note: 'a "b", c', active: true }], '2026-11-01');
+  const row = csv.split('\r\n')[1];
+  assert.equal(row, '\'=SUM(A1),9.99,Monthly,2026-11-01,9.99,Other,Active,"a ""b"", c"');
+});
+
+test('price history grows only when the price changes and is cleaned on import', () => {
+  const old = { cents: 999, history: [] };
+  assert.deepEqual(L.historyAfterEdit(old, 999, '2026-11-01'), []);
+  assert.deepEqual(L.historyAfterEdit(old, 1299, '2026-11-01'), [{ cents: 999, until: '2026-11-01' }]);
+  const out = L.sanitizeSub({ name: 'A', cents: 1, start: '2026-01-01',
+    history: [{ cents: 5, until: '2026-01-01', x: 1 }, { cents: -1, until: '2026-01-01' }, null, { cents: 5, until: 'x' }] });
+  assert.deepEqual(out.history, [{ cents: 5, until: '2026-01-01' }]);
+});
+
+test('a version 1 backup still imports', () => {
+  const out = L.sanitizeImport({ app: 'SubLedger', version: 1, currency: '$', subscriptions: [
+    { id: 'x', name: 'Music', cents: 1099, cycle: 'monthly', start: '2026-12-01', category: 'Music', note: '', active: true }] });
+  assert.equal(out.skipped, 0);
+  assert.equal(out.subs[0].trial, false);
+  assert.deepEqual(out.subs[0].history, []);
+});
+
+test('prices with thousands separators, and search', () => {
+  assert.equal(L.parseMoney('1,299.00'), 129900);
+  assert.equal(L.parseMoney('1,299'), 129900);
+  assert.equal(L.parseMoney('1,29,9'), null);
+  assert.ok(L.matches({ name: 'Netflix', category: 'Streaming', note: '' }, ' STREAM '));
+  assert.ok(!L.matches({ name: 'Netflix', category: 'Streaming', note: '' }, 'gym'));
+});
+
+test('merging replaces the same id and adds the rest', () => {
+  const out = L.mergeSubs([{ id: 'a', v: 1 }, { id: 'b', v: 1 }], [{ id: 'b', v: 2 }, { id: 'c', v: 2 }]);
+  assert.deepEqual(out, [{ id: 'a', v: 1 }, { id: 'b', v: 2 }, { id: 'c', v: 2 }]);
 });

@@ -4,9 +4,15 @@ import android.app.Activity;
 import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.content.pm.PackageInfo;
+import android.content.res.Configuration;
+import android.graphics.Color;
 import android.net.Uri;
 import android.os.Bundle;
+import android.provider.CalendarContract;
+import android.view.View;
+import android.view.Window;
 import android.webkit.JavascriptInterface;
+import android.webkit.RenderProcessGoneDetail;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
@@ -18,10 +24,13 @@ import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.time.LocalDate;
+import java.time.ZoneOffset;
 
 /**
- * Hosts the interface in a WebView and provides the two things a web page
- * cannot do on its own: saving a backup file and picking one to restore.
+ * Hosts the interface in a WebView and provides the things a web page cannot
+ * do on its own: saving a file, picking a backup to restore, and handing a
+ * renewal to the calendar app.
  *
  * The app declares no permissions, including no internet permission.
  * Files are read and written only through the system file picker, and only
@@ -34,14 +43,29 @@ public class MainActivity extends Activity {
     private static final int REQ_IMPORT = 2;
     private static final int MAX_IMPORT_BYTES = 5 * 1024 * 1024;
 
+    private static final String STATE_EXPORT = "pendingExport";
+    /** Android limits how much an activity may save, so big exports are left out. */
+    private static final int MAX_SAVED_CHARS = 200 * 1024;
+
     private WebView web;
     private String pendingExport;
+    /** A script waiting for the page, used when Android restarted the app behind the file picker. */
+    private String pendingScript;
+    private boolean pageReady;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        if (savedInstanceState != null) {
+            pendingExport = savedInstanceState.getString(STATE_EXPORT);
+        }
+        createWebView();
+    }
 
+    private void createWebView() {
+        pageReady = false;
         web = new WebView(this);
+        web.setBackgroundColor(isNightMode() ? 0xFF111111 : Color.WHITE);
         setContentView(web);
 
         WebSettings settings = web.getSettings();
@@ -56,6 +80,24 @@ public class MainActivity extends Activity {
         web.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                return true;
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                pageReady = true;
+                if (pendingScript != null) {
+                    web.evaluateJavascript(pendingScript, null);
+                    pendingScript = null;
+                }
+            }
+
+            // Android may stop the page's process when memory is low. Without
+            // this the whole app would crash. Saved data is not affected.
+            @Override
+            public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+                createWebView();
+                view.destroy();
                 return true;
             }
         });
@@ -74,6 +116,53 @@ public class MainActivity extends Activity {
     protected void onPause() {
         web.onPause();
         super.onPause();
+    }
+
+    @Override
+    protected void onDestroy() {
+        web.destroy();
+        super.onDestroy();
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        if (pendingExport != null && pendingExport.length() <= MAX_SAVED_CHARS) {
+            outState.putString(STATE_EXPORT, pendingExport);
+        }
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        if (pageReady) {
+            run("window.onNightChanged && window.onNightChanged()");
+        }
+    }
+
+    private boolean isNightMode() {
+        int mode = getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
+        return mode == Configuration.UI_MODE_NIGHT_YES;
+    }
+
+    /** Matches the system bars and window to the page. */
+    private void paintBars(boolean dark) {
+        int color = dark ? 0xFF111111 : Color.WHITE;
+        Window window = getWindow();
+        window.setStatusBarColor(color);
+        window.setNavigationBarColor(color);
+        window.getDecorView().setBackgroundColor(color);
+        window.getDecorView().setSystemUiVisibility(dark ? 0
+                : View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
+        web.setBackgroundColor(color);
+    }
+
+    private void run(String script) {
+        if (pageReady) {
+            web.evaluateJavascript(script, null);
+        } else {
+            pendingScript = script;
+        }
     }
 
     /** Lets the page handle Back first (closing a screen), then exits. */
@@ -111,9 +200,9 @@ public class MainActivity extends Activity {
                 throw new IllegalStateException("Nothing to write");
             }
             out.write(pendingExport.getBytes(StandardCharsets.UTF_8));
-            message("Backup saved.");
+            message("File saved.");
         } catch (Exception e) {
-            message("Could not save the backup.");
+            message("Could not save the file.");
         } finally {
             pendingExport = null;
         }
@@ -135,14 +224,14 @@ public class MainActivity extends Activity {
                 }
             }
             String text = new String(buffer.toByteArray(), StandardCharsets.UTF_8);
-            web.evaluateJavascript("window.onImportedText(" + JSONObject.quote(text) + ")", null);
+            run("window.onImportedText(" + JSONObject.quote(text) + ")");
         } catch (Exception e) {
             message("Could not read that file.");
         }
     }
 
     private void message(String text) {
-        web.evaluateJavascript("window.onNativeMessage(" + JSONObject.quote(text) + ")", null);
+        run("window.onNativeMessage(" + JSONObject.quote(text) + ")");
     }
 
     /** Methods the page can call as window.Android.something(). */
@@ -159,18 +248,50 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
-        public void exportBackup(final String json, final String filename) {
+        public boolean isNight() {
+            return isNightMode();
+        }
+
+        @JavascriptInterface
+        public void setDark(final boolean dark) {
+            runOnUiThread(() -> paintBars(dark));
+        }
+
+        /** Opens the calendar app with the event filled in. Needs no permission. */
+        @JavascriptInterface
+        public void addToCalendar(final String title, final String date, final String rule) {
             runOnUiThread(() -> {
-                pendingExport = json;
+                try {
+                    // All day events are measured in UTC.
+                    long start = LocalDate.parse(date).atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli();
+                    Intent intent = new Intent(Intent.ACTION_INSERT, CalendarContract.Events.CONTENT_URI);
+                    intent.putExtra(CalendarContract.Events.TITLE, title);
+                    intent.putExtra(CalendarContract.Events.RRULE, rule);
+                    intent.putExtra(CalendarContract.EXTRA_EVENT_ALL_DAY, true);
+                    intent.putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, start);
+                    intent.putExtra(CalendarContract.EXTRA_EVENT_END_TIME, start + 86400000L);
+                    startActivity(intent);
+                } catch (ActivityNotFoundException e) {
+                    message("No calendar app is available.");
+                } catch (RuntimeException e) {
+                    message("Could not open the calendar.");
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void exportFile(final String text, final String filename, final String type) {
+            runOnUiThread(() -> {
+                pendingExport = text;
                 Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
                 intent.addCategory(Intent.CATEGORY_OPENABLE);
-                intent.setType("application/json");
+                intent.setType(type);
                 intent.putExtra(Intent.EXTRA_TITLE, filename);
                 try {
                     startActivityForResult(intent, REQ_EXPORT);
                 } catch (ActivityNotFoundException e) {
                     pendingExport = null;
-                    message("No file app is available to save the backup.");
+                    message("No file app is available to save the file.");
                 }
             });
         }

@@ -7,55 +7,143 @@
 
   var L = window.Logic;
   var STORAGE_KEY = 'subledger.v1';
+  var LAST_KEY = 'subledger.v1.last';
+  var DAMAGED_KEY = 'subledger.v1.damaged';
   var SORTS = ['date', 'cost', 'name'];
+  var THEMES = ['auto', 'light', 'dark'];
+  var SEARCH_FROM = 6;
 
   var app = document.getElementById('app');
   var statusEl = document.getElementById('status');
   var bridge = window.Android || null;
 
+  var startMessage = '';
   var state = loadState();
+  var query = '';
+  var shownDay = '';
+  var byName = window.Intl && Intl.Collator
+    ? new Intl.Collator(undefined, { sensitivity: 'base', numeric: true }).compare
+    : function (a, b) { return a.localeCompare(b); };
   var route = { name: 'list' };
   var pendingImport = null;
   var statusTimer = null;
 
   /* ---------- storage ---------- */
 
-  function loadState() {
-    var fallback = { currency: '$', sort: 'date', subs: [] };
+  function emptyState() {
+    return { currency: '$', sort: 'date', theme: 'auto', subs: [] };
+  }
+
+  /* Returns a usable state, or null if the text is damaged. */
+  function readState(raw) {
     try {
-      var raw = localStorage.getItem(STORAGE_KEY);
-      if (!raw) return fallback;
       var data = JSON.parse(raw);
       var clean = L.sanitizeImport(data);
-      if (!clean) return fallback;
+      if (!clean) return null;
       return {
         currency: clean.currency,
         sort: SORTS.indexOf(data.sort) >= 0 ? data.sort : 'date',
+        theme: THEMES.indexOf(data.theme) >= 0 ? data.theme : 'auto',
         subs: clean.subs
       };
     } catch (e) {
-      return fallback;
+      return null;
     }
   }
 
+  /*
+   * The last good save is kept beside the current one. If the current one is
+   * damaged, it is set aside instead of being overwritten.
+   */
+  function loadState() {
+    try {
+      var raw = localStorage.getItem(STORAGE_KEY);
+      var good = raw ? readState(raw) : null;
+      if (good) return good;
+      var last = localStorage.getItem(LAST_KEY);
+      var older = last ? readState(last) : null;
+      if (raw) {
+        try { localStorage.setItem(DAMAGED_KEY, raw); } catch (e) { /* storage full */ }
+      }
+      if (older) {
+        startMessage = 'Your saved data was damaged. The copy from before your last change is back.';
+        return older;
+      }
+      if (raw) startMessage = 'Your saved data could not be read. Import a backup to restore it.';
+    } catch (e) {
+      startMessage = 'This phone is blocking storage, so changes will not be kept.';
+    }
+    return emptyState();
+  }
+
+  /* Returns false, and says so, if the phone refused the write. */
   function saveState() {
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify({
+      var text = JSON.stringify({
         currency: state.currency,
         sort: state.sort,
+        theme: state.theme,
         subscriptions: state.subs
-      }));
+      });
+      var old = localStorage.getItem(STORAGE_KEY);
+      if (old === text) return true;
+      localStorage.setItem(STORAGE_KEY, text);
+      if (old && readState(old)) {
+        try { localStorage.setItem(LAST_KEY, old); } catch (e) { /* the main save worked */ }
+      }
+      return true;
     } catch (e) {
       say('Could not save. Phone storage may be full.');
+      return false;
     }
   }
+
+  function saveAndSay(message, undo) {
+    if (saveState()) say(message, undo);
+  }
+
+  /* Puts the list back the way it was before a delete or a replace. */
+  function undoTo(subs, currency) {
+    return function () {
+      state.subs = subs;
+      state.currency = currency;
+      saveAndSay('Put back.');
+      go('list');
+    };
+  }
+
+  function eraseAll() {
+    [STORAGE_KEY, LAST_KEY, DAMAGED_KEY].forEach(function (k) {
+      localStorage.removeItem(k);
+    });
+    state = emptyState();
+    applyTheme();
+  }
+
+  /* ---------- light and dark ---------- */
+
+  function applyTheme() {
+    var night = bridge && bridge.isNight ? bridge.isNight()
+      : !!(window.matchMedia && matchMedia('(prefers-color-scheme: dark)').matches);
+    var dark = state.theme === 'dark' || (state.theme === 'auto' && night);
+    document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+    if (bridge && bridge.setDark) bridge.setDark(dark);
+  }
+
+  window.onNightChanged = applyTheme;
 
   /* ---------- small helpers ---------- */
 
-  function say(message) {
+  function say(message, undo) {
     statusEl.textContent = message;
+    if (undo) {
+      statusEl.appendChild(h('button', {
+        type: 'button', text: 'Undo',
+        onclick: function () { undo(); }
+      }));
+    }
     clearTimeout(statusTimer);
-    statusTimer = setTimeout(function () { statusEl.textContent = ''; }, 4000);
+    statusTimer = setTimeout(function () { statusEl.textContent = ''; }, undo ? 8000 : 4000);
   }
 
   function append(parent, child) {
@@ -129,22 +217,36 @@
   function sorter(mode) {
     return function (a, b) {
       if (a.s.active !== b.s.active) return a.s.active ? -1 : 1;
-      if (mode === 'cost') return (b.monthly - a.monthly) || a.s.name.localeCompare(b.s.name);
-      if (mode === 'name') return a.s.name.localeCompare(b.s.name);
-      return (a.days - b.days) || a.s.name.localeCompare(b.s.name);
+      if (mode === 'cost') return (b.monthly - a.monthly) || byName(a.s.name, b.s.name);
+      if (mode === 'name') return byName(a.s.name, b.s.name);
+      return (a.days - b.days) || byName(a.s.name, b.s.name);
     };
+  }
+
+  function rowFor(r, today) {
+    var s = r.s;
+    var trial = L.inTrial(s, today);
+    var cycle = L.CYCLES[s.cycle].label;
+    var when = L.formatDate(r.next, today) + ' (' + L.describeDays(r.days) + ')';
+    var line2 = !s.active ? cycle + ', paused'
+      : trial ? 'Free trial, first charge ' + when
+        : cycle + ', renews ' + when;
+    return h('button', {
+      type: 'button',
+      class: 'row' + (s.active && r.days <= 7 ? ' soon' : '') + (s.active ? '' : ' paused'),
+      onclick: function () { go('form', s.id); }
+    },
+      h('span', { class: 'line1' },
+        h('span', { text: s.name }),
+        h('span', { text: money(s.cents) })),
+      h('span', { class: 'line2', text: line2 }),
+      s.note ? h('span', { class: 'line3', text: s.note }) : null);
   }
 
   function viewList() {
     var today = L.todayString();
-    var rows = state.subs.map(function (s) {
-      var next = L.nextRenewal(s.start, s.cycle, today);
-      return { s: s, next: next, days: L.daysBetween(today, next), monthly: L.monthlyCents(s) };
-    });
-    rows.sort(sorter(state.sort));
-
-    var t = L.totals(state.subs);
-    var due = L.dueWithin(state.subs, today, 7);
+    var t = L.totals(state.subs, today);
+    var due = L.upcoming(state.subs, today, 7);
     var paused = state.subs.length - t.active;
     var out = [];
 
@@ -156,10 +258,12 @@
         h('div', { class: 'label', text: 'Per year' }),
         h('div', { class: 'big', text: money(t.yearly) }))));
 
-    var meta = t.active + ' active' + (paused ? ', ' + paused + ' paused' : '');
-    if (due.count) {
-      meta += '. Next 7 days: ' + money(due.cents) + ' across ' + due.count +
-        (due.count === 1 ? ' renewal' : ' renewals');
+    var meta = t.active + ' active' +
+      (t.trials ? ' (' + t.trials + ' on a free trial)' : '') +
+      (paused ? ', ' + paused + ' paused' : '');
+    if (due.length) {
+      meta += '. Next 7 days: ' + money(due.reduce(function (sum, d) { return sum + d.cents; }, 0)) +
+        ' across ' + due.length + (due.length === 1 ? ' charge' : ' charges');
     }
     out.push(h('p', { class: 'meta', text: meta }));
 
@@ -170,12 +274,47 @@
       return out;
     }
 
+    out.push(h('button', {
+      type: 'button', class: 'wide', text: 'See upcoming charges',
+      onclick: function () { go('upcoming'); }
+    }));
+
+    var rows = state.subs.map(function (s) {
+      var next = L.nextRenewal(s.start, s.cycle, today);
+      return { s: s, next: next, days: L.daysBetween(today, next), monthly: L.monthlyCents(s) };
+    });
+    var list = h('div', { class: 'rows' });
+
+    /* Only the rows are redrawn while typing or sorting. */
+    function drawRows() {
+      var part = document.createDocumentFragment();
+      var shown = rows.filter(function (r) { return L.matches(r.s, query); });
+      shown.sort(sorter(state.sort));
+      shown.forEach(function (r) { part.appendChild(rowFor(r, today)); });
+      if (!shown.length) part.appendChild(h('p', { class: 'empty', text: 'Nothing matches that search.' }));
+      list.textContent = '';
+      list.appendChild(part);
+    }
+
+    if (state.subs.length >= SEARCH_FROM) {
+      out.push(h('input', {
+        type: 'search', class: 'search', 'aria-label': 'Search subscriptions',
+        placeholder: 'Search name, category or note', autocomplete: 'off', value: query,
+        oninput: function (e) {
+          query = e.target.value;
+          drawRows();
+        }
+      }));
+    } else {
+      query = '';
+    }
+
     var sortSelect = h('select', {
       'aria-label': 'Sort order',
       onchange: function (e) {
         state.sort = e.target.value;
         saveState();
-        render();
+        drawRows();
       }
     },
       h('option', { value: 'date', selected: state.sort === 'date', text: 'Next renewal' }),
@@ -183,36 +322,69 @@
       h('option', { value: 'name', selected: state.sort === 'name', text: 'Name' }));
     out.push(h('div', { class: 'sortline' }, h('span', { text: 'Sort by' }), sortSelect));
 
-    rows.forEach(function (r) {
-      var s = r.s;
-      var soon = s.active && r.days <= 7;
-      var cycle = L.CYCLES[s.cycle].label;
-      var line2 = s.active
-        ? cycle + ', renews ' + L.formatDate(r.next, today) + ' (' + L.describeDays(r.days) + ')'
-        : cycle + ', paused';
-      out.push(h('button', {
-        type: 'button',
-        class: 'row' + (soon ? ' soon' : '') + (s.active ? '' : ' paused'),
-        onclick: function () { go('form', s.id); }
-      },
-        h('span', { class: 'line1' },
-          h('span', { text: s.name }),
-          h('span', { text: money(s.cents) })),
-        h('span', { class: 'line2', text: line2 }),
-        s.note ? h('span', { class: 'line3', text: s.note }) : null));
-    });
+    drawRows();
+    out.push(list);
 
     var cats = Object.keys(t.byCategory);
     if (cats.length > 1) {
       cats.sort(function (a, b) { return t.byCategory[b] - t.byCategory[a]; });
       out.push(h('h2', { text: 'By category, per month' }));
       cats.forEach(function (c) {
-        out.push(h('div', { class: 'cat' },
-          h('span', { text: c }),
-          h('span', { text: money(t.byCategory[c]) })));
+        out.push(barLine(c, t.byCategory[c], t.byCategory[cats[0]]));
       });
     }
+    if (t.pausedYearly) {
+      out.push(h('p', {
+        class: 'small',
+        text: 'Your paused subscriptions would cost ' + money(t.pausedYearly) + ' a year.'
+      }));
+    }
 
+    return out;
+  }
+
+  function barLine(label, cents, most) {
+    var fill = h('span', { class: 'fill' });
+    fill.style.width = (most ? Math.round(cents / most * 100) : 0) + '%';
+    return h('div', { class: 'cat' },
+      h('span', { text: label }),
+      h('span', { text: money(cents) }),
+      h('span', { class: 'track', 'aria-hidden': 'true' }, fill));
+  }
+
+  /* ---------- upcoming charges ---------- */
+
+  function viewUpcoming() {
+    var today = L.todayString();
+    var items = L.upcoming(state.subs, today, 30);
+    var months = L.forecast(state.subs, today, 12);
+    var most = months.reduce(function (m, x) { return Math.max(m, x.cents); }, 0);
+    var total = items.reduce(function (sum, i) { return sum + i.cents; }, 0);
+    var out = [h('h2', { text: 'Next 30 days' })];
+
+    out.push(h('p', {
+      text: items.length
+        ? money(total) + ' across ' + items.length + (items.length === 1 ? ' charge.' : ' charges.')
+        : 'Nothing is due in the next 30 days.'
+    }));
+    items.forEach(function (i) {
+      out.push(h('button', {
+        type: 'button', class: 'row' + (i.days <= 7 ? ' soon' : ''),
+        onclick: function () { go('form', i.id); }
+      },
+        h('span', { class: 'line1' },
+          h('span', { text: i.name }),
+          h('span', { text: money(i.cents) })),
+        h('span', {
+          class: 'line2',
+          text: L.formatDate(i.date, today) + ' (' + L.describeDays(i.days) + ')' +
+            (i.firstCharge ? ', free trial ends' : '')
+        })));
+    });
+
+    out.push(h('h2', { text: 'Month by month' }));
+    out.push(h('p', { class: 'small', text: 'What will really be charged each month. This month counts from today.' }));
+    months.forEach(function (m) { out.push(barLine(m.label, m.cents, most)); });
     return out;
   }
 
@@ -250,6 +422,9 @@
       value: editing ? editing.note : ''
     });
     var activeIn = h('input', { type: 'checkbox', checked: editing ? editing.active : true });
+    var trialIn = h('input', {
+      type: 'checkbox', checked: editing ? L.inTrial(editing, L.todayString()) : false
+    });
     var errorEl = h('p', { class: 'error', role: 'alert' });
 
     function fail(message) {
@@ -258,10 +433,16 @@
 
     function save() {
       var name = nameIn.value.trim();
-      var cents = L.parseMoney(priceIn.value);
+      var typed = priceIn.value.trim();
+      if (state.currency && typed.indexOf(state.currency) === 0) typed = typed.slice(state.currency.length);
+      var cents = L.parseMoney(typed);
+      var today = L.todayString();
       if (!name) return fail('Enter a name.');
       if (cents === null) return fail('Enter a price like 9.99.');
       if (!L.parseDate(startIn.value)) return fail('Pick a renewal date.');
+      if (trialIn.checked && startIn.value <= today) {
+        return fail('For a free trial, set the renewal date to the day you first get charged.');
+      }
 
       var sub = {
         id: editing ? editing.id : L.newId(),
@@ -271,15 +452,16 @@
         start: startIn.value,
         category: catIn.value,
         note: noteIn.value.trim().slice(0, 200),
+        trial: trialIn.checked,
+        history: editing ? L.historyAfterEdit(editing, cents, today) : [],
         active: activeIn.checked
       };
       if (editing) {
         state.subs = state.subs.map(function (s) { return s.id === sub.id ? sub : s; });
       } else {
-        state.subs.push(sub);
+        state.subs = state.subs.concat(sub);
       }
-      saveState();
-      say(editing ? 'Saved.' : 'Added.');
+      saveAndSay(editing ? 'Saved.' : 'Added.');
       go('list');
     }
 
@@ -288,9 +470,9 @@
       h('button', { type: 'button', text: 'Cancel', onclick: function () { go('list'); } }));
     if (editing) {
       actions.appendChild(confirmButton('Delete', 'Tap again to delete', function () {
-        state.subs = state.subs.filter(function (s) { return s.id !== editing.id; });
-        saveState();
-        say('Deleted.');
+        var before = state.subs;
+        state.subs = before.filter(function (s) { return s.id !== editing.id; });
+        saveAndSay('Deleted ' + editing.name + '.', undoTo(before, state.currency));
         go('list');
       }));
     }
@@ -300,18 +482,51 @@
       field('Price', priceIn, 'What you are charged each time, in ' + state.currency + '.'),
       field('Billed', cycleIn),
       field('Renewal date', startIn, 'Any date works. A date in the past rolls forward on its own.'),
+      h('label', { class: 'check' }, trialIn, h('span', { text: 'Free trial. The renewal date is the first charge.' })),
       field('Category', catIn),
       field('Note', noteIn),
       h('label', { class: 'check' }, activeIn, h('span', { text: 'Active. Untick to pause without deleting.' })),
       errorEl,
-      actions
+      actions,
+      editing ? details(editing) : null
     ];
+  }
+
+  /* Calendar reminder and old prices, shown under an existing subscription. */
+  function details(sub) {
+    var today = L.todayString();
+    var out = [];
+    if (sub.active) {
+      out.push(h('h2', { text: 'Reminder' }));
+      out.push(h('p', { class: 'small', text: 'Opens your calendar app with this renewal filled in. You choose whether to save it there.' }));
+      out.push(h('div', { class: 'actions' },
+        h('button', { type: 'button', text: 'Add to calendar', onclick: function () { addToCalendar(sub); } })));
+    }
+    if (sub.history && sub.history.length) {
+      out.push(h('h2', { text: 'Past prices' }));
+      sub.history.slice().reverse().forEach(function (p) {
+        out.push(h('div', { class: 'cat' },
+          h('span', { text: 'Until ' + L.formatDate(p.until, today) }),
+          h('span', { text: money(p.cents) })));
+      });
+    }
+    return out;
+  }
+
+  function addToCalendar(sub) {
+    var today = L.todayString();
+    var title = sub.name + ' renews (' + money(sub.cents) + ')';
+    if (bridge && bridge.addToCalendar) {
+      bridge.addToCalendar(title, L.nextRenewal(sub.start, sub.cycle, today), L.repeatRule(sub));
+    } else {
+      downloadInBrowser(L.buildIcs(sub, today, title), 'renewal.ics', 'text/calendar');
+    }
   }
 
   /* ---------- settings, backup, import ---------- */
 
-  function downloadInBrowser(text, filename) {
-    var url = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
+  function downloadInBrowser(text, filename, type) {
+    var url = URL.createObjectURL(new Blob([text], { type: type }));
     var a = document.createElement('a');
     a.href = url;
     a.download = filename;
@@ -321,11 +536,21 @@
     setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
   }
 
+  function exportFile(text, filename, type) {
+    if (bridge && bridge.exportFile) bridge.exportFile(text, filename, type);
+    else downloadInBrowser(text, filename, type);
+  }
+
+  function stamp() {
+    return L.todayString().replace(/-/g, '_');
+  }
+
   function exportBackup() {
-    var json = L.buildExport(state);
-    var filename = 'subledger_backup_' + L.todayString().replace(/-/g, '_') + '.json';
-    if (bridge && bridge.exportBackup) bridge.exportBackup(json, filename);
-    else downloadInBrowser(json, filename);
+    exportFile(L.buildExport(state), 'subledger_backup_' + stamp() + '.json', 'application/json');
+  }
+
+  function exportSheet() {
+    exportFile('\uFEFF' + L.buildCsv(state.subs, L.todayString()), 'subledger_' + stamp() + '.csv', 'text/csv');
   }
 
   function importBackup() {
@@ -372,14 +597,24 @@
       onchange: function (e) {
         state.currency = e.target.value.trim() || '$';
         e.target.value = state.currency;
-        saveState();
-        say('Currency symbol saved.');
+        saveAndSay('Currency symbol saved.');
       }
     });
+    var themeIn = h('select', {
+      onchange: function (e) {
+        state.theme = e.target.value;
+        applyTheme();
+        saveState();
+      }
+    },
+      h('option', { value: 'auto', selected: state.theme === 'auto', text: 'Same as phone' }),
+      h('option', { value: 'light', selected: state.theme === 'light', text: 'Light' }),
+      h('option', { value: 'dark', selected: state.theme === 'dark', text: 'Dark' }));
     var version = bridge && bridge.getVersion ? bridge.getVersion() : '';
 
     return [
       field('Currency symbol', currencyIn, 'Shown in front of prices. Examples: $, EUR, GBP.'),
+      field('Appearance', themeIn),
 
       h('h2', { text: 'Backup' }),
       h('p', { text: 'Your data lives only on this phone. Save a backup file now and then so you can restore it after a reinstall or on a new phone.' }),
@@ -387,11 +622,15 @@
         h('button', { type: 'button', text: 'Export backup', onclick: exportBackup }),
         h('button', { type: 'button', text: 'Import backup', onclick: importBackup })),
 
+      h('h2', { text: 'Spreadsheet' }),
+      h('p', { text: 'Save your list as a CSV file for Excel or Google Sheets. Use a backup, not this, to restore the app.' }),
+      h('div', { class: 'actions' },
+        h('button', { type: 'button', text: 'Export spreadsheet', onclick: exportSheet })),
+
       h('h2', { text: 'Erase' }),
       h('div', { class: 'actions' },
         confirmButton('Delete all data', 'Tap again to erase everything', function () {
-          state.subs = [];
-          saveState();
+          eraseAll();
           say('All data deleted.');
           go('list');
         })),
@@ -418,21 +657,21 @@
         h('button', {
           type: 'button', class: 'primary', text: 'Add to current data',
           onclick: function () {
-            state.subs = L.mergeSubs(state.subs, p.subs);
+            var before = state.subs;
+            state.subs = L.mergeSubs(before, p.subs);
             pendingImport = null;
-            saveState();
-            say('Imported.');
+            saveAndSay('Imported.', undoTo(before, state.currency));
             go('list');
           }
         }),
         h('button', {
           type: 'button', text: 'Replace current data',
           onclick: function () {
+            var undo = undoTo(state.subs, state.currency);
             state.subs = p.subs;
             state.currency = p.currency;
             pendingImport = null;
-            saveState();
-            say('Imported.');
+            saveAndSay('Imported.', undo);
             go('list');
           }
         }),
@@ -455,6 +694,9 @@
       var exists = state.subs.some(function (s) { return s.id === route.id; });
       title = exists ? 'Edit subscription' : 'Add subscription';
       body = viewForm(route.id);
+    } else if (route.name === 'upcoming') {
+      title = 'Upcoming charges';
+      body = viewUpcoming();
     } else if (route.name === 'settings') {
       title = 'Settings';
       body = viewSettings();
@@ -468,6 +710,7 @@
       body = viewList();
     }
 
+    shownDay = L.todayString();
     app.textContent = '';
     app.appendChild(h('header', { class: 'top' },
       h('h1', { text: title }),
@@ -501,5 +744,17 @@
     return true;
   };
 
+  /* Dates move on if the app was left open overnight. Forms are left alone. */
+  document.addEventListener('visibilitychange', function () {
+    var reading = route.name === 'list' || route.name === 'upcoming';
+    if (!document.hidden && reading && shownDay !== L.todayString()) render();
+  });
+  if (window.matchMedia) {
+    var mq = matchMedia('(prefers-color-scheme: dark)');
+    if (mq.addEventListener) mq.addEventListener('change', applyTheme);
+  }
+
+  applyTheme();
   render();
+  if (startMessage) say(startMessage);
 })();
